@@ -319,7 +319,7 @@ fn capture(pid: u32) -> io::Result<Frame> {
             return Err(io::Error::other("Unable to allocate a game screenshot."));
         }
         let previous = SelectObject(dc, bitmap);
-        let frame = if !previous.is_null() && PrintWindow(hwnd, dc, 3) != 0 {
+        let frame = if !previous.is_null() && PrintWindow(hwnd, dc, 2) != 0 {
             let stride = width as usize * 4;
             let width = width as usize;
             let height = height as usize;
