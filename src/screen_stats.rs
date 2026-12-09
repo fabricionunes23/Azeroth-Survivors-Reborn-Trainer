@@ -45,27 +45,59 @@ impl Drop for Apartment {
 
 pub fn read(pid: u32) -> io::Result<String> {
     let started = Instant::now();
-    let frame = capture(pid)?;
+
+    event("ocr.stage", format_args!("stage=capture_start pid={pid}"));
+    let frame = capture(pid)
+        .map_err(|e| io::Error::other(format!("CAPTURE FAILED: {e}")))?;
+
     let captured = started.elapsed();
-    let _apartment = Apartment::enter().map_err(io::Error::other)?;
-    let engine = OcrEngine::TryCreateFromUserProfileLanguages().map_err(io::Error::other)?;
+    event(
+        "ocr.stage",
+        format_args!(
+            "stage=capture_ok pid={pid} width={} height={} elapsed_ms={}",
+            frame.width, frame.height, captured.as_millis()
+        ),
+    );
+
+    event("ocr.stage", format_args!("stage=winrt_init_start pid={pid}"));
+    let _apartment = Apartment::enter()
+        .map_err(|e| io::Error::other(format!("OCR WINRT INIT FAILED: {e}")))?;
+    event("ocr.stage", format_args!("stage=winrt_init_ok pid={pid}"));
+
+    event("ocr.stage", format_args!("stage=engine_create_start pid={pid}"));
+    let engine = OcrEngine::TryCreateFromUserProfileLanguages()
+        .map_err(|e| io::Error::other(format!("OCR ENGINE CREATE FAILED: {e}")))?;
+    event("ocr.stage", format_args!("stage=engine_create_ok pid={pid}"));
+
     let image = RgbaImage::from_raw(frame.width as u32, frame.height as u32, frame.pixels)
-        .ok_or_else(|| io::Error::other("Invalid game capture dimensions."))?;
+        .ok_or_else(|| io::Error::other("IMAGE CREATION FAILED: invalid capture dimensions"))?;
+
     let (width, height) = image.dimensions();
-    let limit = OcrEngine::MaxImageDimension().map_err(io::Error::other)?;
+    let limit = OcrEngine::MaxImageDimension()
+        .map_err(|e| io::Error::other(format!("OCR MAX IMAGE DIMENSION FAILED: {e}")))?;
+
     if width.max(height) > limit {
-        return Err(io::Error::other(
-            "Game window is too large for Windows OCR.",
-        ));
+        return Err(io::Error::other(format!(
+            "OCR IMAGE TOO LARGE: image={}x{}, Windows OCR limit={limit}",
+            width, height
+        )));
     }
-    // Scan the whole game window; the Stats column is located from its heading.
-    // Resize only when enlarging: at scale 1 the resize would only cost time.
+
     let scale = (limit / width.max(height)).clamp(1, 3);
     let scanned = if scale > 1 {
         image::imageops::resize(&image, width * scale, height * scale, FilterType::Lanczos3)
     } else {
         image
     };
+
+    event(
+        "ocr.stage",
+        format_args!(
+            "stage=recognize_start pid={pid} width={} height={} scale={scale}",
+            scanned.width(), scanned.height()
+        ),
+    );
+
     let recognizing = Instant::now();
     let result = recognize(
         &engine,
@@ -73,25 +105,32 @@ pub fn read(pid: u32) -> io::Result<String> {
         scanned.width() as usize,
         scanned.height() as usize,
     )
-    .map_err(io::Error::other)?;
+    .map_err(|e| io::Error::other(format!("OCR RECOGNITION FAILED: {e}")))?;
+
     event(
         "ocr.scan",
         format_args!(
             "pid={pid} capture_ms={} recognize_ms={} scale={scale}",
-            captured.as_millis(),
-            recognizing.elapsed().as_millis()
+            captured.as_millis(), recognizing.elapsed().as_millis()
         ),
     );
+
+    event("ocr.stage", format_args!("stage=stats_column_start pid={pid}"));
     let columns = stats_column(&result, scanned.width() as f32)
-        .map_err(io::Error::other)?
+        .map_err(|e| io::Error::other(format!("OCR WORD/COLUMN READ FAILED: {e}")))?
         .ok_or_else(|| {
             io::Error::other(
-                "Stats panel was not found on the game screen. Open Character in Reborn and try again.",
+                "STATS PANEL NOT FOUND: OCR completed, but Stats with OFFENSE and DEFENSE was not detected.",
             )
         })?;
-    let rows = stat_rows(&result, Some(columns)).map_err(io::Error::other)?;
+
+    let rows = stat_rows(&result, Some(columns))
+        .map_err(|e| io::Error::other(format!("OCR ROW EXTRACTION FAILED: {e}")))?;
+
     panel_text(&rows).ok_or_else(|| {
-        io::Error::other("Stats panel was not recognized. Open Character in Reborn and try again.")
+        io::Error::other(
+            "STATS TEXT NOT RECOGNIZED: OCR ran, but expected labels and numeric values were not found.",
+        )
     })
 }
 
@@ -101,8 +140,10 @@ fn panel_text(rows: &str) -> Option<String> {
         .map(str::trim)
         .skip_while(|line| !line.eq_ignore_ascii_case("Stats"));
     lines.next()?;
+
     let mut section = "";
     let mut readings = Vec::new();
+
     for line in lines {
         if ["RUN", "OFFENSE", "DEFENSE", "UTILITY"]
             .iter()
@@ -112,26 +153,24 @@ fn panel_text(rows: &str) -> Option<String> {
             readings.push(line.to_owned());
             continue;
         }
+
         if section.is_empty() {
             continue;
         }
+
         let labels: &[&str] = if section.eq_ignore_ascii_case("RUN") {
             &["Time", "Experience", "Kills", "Gold", "Rerolls"]
         } else if section.eq_ignore_ascii_case("OFFENSE") {
             &[
-                "Damage",
-                "Critical strike",
-                "Critical damage",
-                "Cooldown reduction",
-                "Area of effect",
-                "Extra targets",
-                "Echo",
+                "Damage", "Critical strike", "Critical damage", "Cooldown reduction",
+                "Area of effect", "Extra targets", "Echo",
             ]
         } else if section.eq_ignore_ascii_case("DEFENSE") {
             &["Health per second", "Health", "Damage reduction"]
         } else {
             &["Movement speed", "Pickup range", "Gold find", "Luck"]
         };
+
         if labels.iter().any(|label| {
             line.get(..label.len())
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(label))
@@ -142,15 +181,10 @@ fn panel_text(rows: &str) -> Option<String> {
             readings.push(line.to_owned());
         }
     }
-    (readings
-        .iter()
-        .any(|line| line.eq_ignore_ascii_case("OFFENSE"))
-        && readings
-            .iter()
-            .any(|line| line.eq_ignore_ascii_case("DEFENSE"))
-        && readings
-            .iter()
-            .any(|line| line.bytes().any(|byte| byte.is_ascii_digit())))
+
+    (readings.iter().any(|line| line.eq_ignore_ascii_case("OFFENSE"))
+        && readings.iter().any(|line| line.eq_ignore_ascii_case("DEFENSE"))
+        && readings.iter().any(|line| line.bytes().any(|byte| byte.is_ascii_digit())))
     .then(|| readings.join("\n"))
 }
 
@@ -163,6 +197,7 @@ fn recognize(
     let writer = DataWriter::new()?;
     writer.WriteBytes(pixels)?;
     let buffer = writer.DetachBuffer()?;
+
     let bitmap = SoftwareBitmap::CreateWithAlpha(
         BitmapPixelFormat::Bgra8,
         width as i32,
@@ -184,6 +219,7 @@ struct Word {
 fn collect_words(result: &OcrResult) -> windows::core::Result<Vec<Word>> {
     let lines = result.Lines()?;
     let mut words = Vec::new();
+
     for index in 0..lines.Size()? {
         let line = lines.GetAt(index)?.Words()?;
         for index in 0..line.Size()? {
@@ -201,19 +237,13 @@ fn collect_words(result: &OcrResult) -> windows::core::Result<Vec<Word>> {
     Ok(words)
 }
 
-// The Stats heading sits in the middle of its column; the column spans about 8.5% of the
-// game width to the left of the heading and 7.5% to the right.
 fn stats_column(result: &OcrResult, width: f32) -> windows::core::Result<Option<(f32, f32)>> {
     let words = collect_words(result)?;
-    for heading in words
-        .iter()
-        .filter(|word| word.text.eq_ignore_ascii_case("Stats"))
-    {
+    for heading in words.iter().filter(|word| word.text.eq_ignore_ascii_case("Stats")) {
         let columns = (
             heading.center_x - 0.085 * width,
             heading.center_x + 0.075 * width,
         );
-        // Another "Stats" text elsewhere on screen has no OFFENSE and DEFENSE sections under it.
         let has_section = |name: &str| {
             words.iter().any(|word| {
                 let inside = (columns.0..=columns.1).contains(&word.center_x);
@@ -232,14 +262,18 @@ fn stat_rows(result: &OcrResult, columns: Option<(f32, f32)>) -> windows::core::
         .into_iter()
         .filter(|word| columns.is_none_or(|(left, right)| (left..=right).contains(&word.center_x)))
         .collect();
+
     words.sort_by(|a, b| a.center.total_cmp(&b.center));
     let mut text = String::new();
     let mut remaining = words.as_mut_slice();
+
     while let Some(first) = remaining.first() {
-        let end = remaining
-            .partition_point(|word| word.center - first.center <= (first.height * 0.5).max(3.0));
+        let end = remaining.partition_point(|word| {
+            word.center - first.center <= (first.height * 0.5).max(3.0)
+        });
         let (row, rest) = remaining.split_at_mut(end);
         row.sort_by(|a, b| a.x.total_cmp(&b.x));
+
         for word in row {
             text.push_str(&word.text);
             text.push(' ');
@@ -255,14 +289,17 @@ fn game_window(pid: u32) -> HWND {
         pid: u32,
         hwnd: HWND,
     }
+
     unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> i32 {
         unsafe {
             let search = &mut *(data as *mut Search);
             let mut owner = 0;
             GetWindowThreadProcessId(hwnd, &mut owner);
+
             if owner == search.pid && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
                 let mut title = [0u16; 64];
                 let len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) as usize;
+
                 if String::from_utf16_lossy(&title[..len])
                     .to_ascii_lowercase()
                     .starts_with("azeroth survivors")
@@ -274,11 +311,9 @@ fn game_window(pid: u32) -> HWND {
             1
         }
     }
+
     unsafe {
-        let mut search = Search {
-            pid,
-            hwnd: null_mut(),
-        };
+        let mut search = Search { pid, hwnd: null_mut() };
         EnumWindows(Some(visit), (&mut search as *mut Search) as LPARAM);
         search.hwnd
     }
@@ -286,18 +321,21 @@ fn game_window(pid: u32) -> HWND {
 
 fn capture(pid: u32) -> io::Result<Frame> {
     let hwnd = game_window(pid);
+
     unsafe {
         let mut bounds: RECT = std::mem::zeroed();
         if hwnd.is_null() || GetClientRect(hwnd, &mut bounds) == 0 {
-            return Err(io::Error::other("Game window is unavailable."));
+            return Err(io::Error::other("GAME WINDOW NOT FOUND for this PID."));
         }
+
         let width = bounds.right - bounds.left;
         let height = bounds.bottom - bounds.top;
         if !(200..=4096).contains(&width) || !(200..=4096).contains(&height) {
-            return Err(io::Error::other(
-                "Game window size is outside the capture range.",
-            ));
+            return Err(io::Error::other(format!(
+                "INVALID GAME WINDOW SIZE: {width}x{height}."
+            )));
         }
+
         let mut info: BITMAPINFO = std::mem::zeroed();
         info.bmiHeader.biSize = size_of_val(&info.bmiHeader) as u32;
         info.bmiHeader.biWidth = width;
@@ -305,10 +343,15 @@ fn capture(pid: u32) -> io::Result<Frame> {
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
         info.bmiHeader.biCompression = BI_RGB;
+
         let dc = CreateCompatibleDC(null_mut());
         if dc.is_null() {
-            return Err(io::Error::last_os_error());
+            return Err(io::Error::other(format!(
+                "CREATE COMPATIBLE DC FAILED: {}",
+                io::Error::last_os_error()
+            )));
         }
+
         let mut bits = null_mut();
         let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
         if bitmap.is_null() || bits.is_null() {
@@ -316,26 +359,54 @@ fn capture(pid: u32) -> io::Result<Frame> {
                 DeleteObject(bitmap);
             }
             DeleteDC(dc);
-            return Err(io::Error::other("Unable to allocate a game screenshot."));
+            return Err(io::Error::other(format!(
+                "CREATE DIB SECTION FAILED: {}",
+                io::Error::last_os_error()
+            )));
         }
+
         let previous = SelectObject(dc, bitmap);
-        let frame = if !previous.is_null() && PrintWindow(hwnd, dc, 2) != 0 {
-            let stride = width as usize * 4;
-            let width = width as usize;
-            let height = height as usize;
-            let source = slice::from_raw_parts(bits.cast::<u8>(), stride * height);
-            let pixels = source.to_vec();
-            Ok(Frame {
-                pixels,
-                width,
-                height,
-            })
-        } else {
-            Err(io::Error::other("The game did not return a screenshot."))
-        };
-        if !previous.is_null() {
-            SelectObject(dc, previous);
+        if previous.is_null() {
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            return Err(io::Error::other(format!(
+                "SELECT OBJECT FAILED: {}",
+                io::Error::last_os_error()
+            )));
         }
+
+        // Flag 2 is the capture mode that produced non-empty pixels in the user's test.
+        let print_ok = PrintWindow(hwnd, dc, 2) != 0;
+
+        let frame = if print_ok {
+            let stride = width as usize * 4;
+            let width_usize = width as usize;
+            let height_usize = height as usize;
+            let source = slice::from_raw_parts(bits.cast::<u8>(), stride * height_usize);
+            let pixels = source.to_vec();
+            let nonzero_bytes = pixels.iter().filter(|&&byte| byte != 0).count();
+
+            event(
+                "ocr.capture",
+                format_args!(
+                    "pid={pid} method=PrintWindow_flag_2 width={width_usize} height={height_usize} nonzero_bytes={nonzero_bytes}"
+                ),
+            );
+
+            if nonzero_bytes == 0 {
+                Err(io::Error::other("PRINTWINDOW SUCCEEDED BUT CAPTURE BUFFER IS EMPTY."))
+            } else {
+                Ok(Frame { pixels, width: width_usize, height: height_usize })
+            }
+        } else {
+            // PrintWindow may return FALSE without setting a useful last-error value.
+            let last_error = io::Error::last_os_error();
+            Err(io::Error::other(format!(
+                "PRINTWINDOW FAILED (flag=2, return=FALSE). Last OS error: {last_error}"
+            )))
+        };
+
+        SelectObject(dc, previous);
         DeleteObject(bitmap);
         DeleteDC(dc);
         frame
