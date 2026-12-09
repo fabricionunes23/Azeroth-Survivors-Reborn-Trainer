@@ -43,20 +43,110 @@ impl Drop for Apartment {
     }
 }
 
+
 pub fn read(pid: u32) -> io::Result<String> {
     let started = Instant::now();
-    let frame = capture(pid)?;
+
+    event("ocr.stage", format_args!("stage=capture_start pid={pid}"));
+    let frame = capture(pid)
+        .map_err(|e| io::Error::other(format!("CAPTURE FAILED: {e}")))?;
+
     let captured = started.elapsed();
-    let _apartment = Apartment::enter().map_err(io::Error::other)?;
-    let engine = OcrEngine::TryCreateFromUserProfileLanguages().map_err(io::Error::other)?;
-    let image = RgbaImage::from_raw(frame.width as u32, frame.height as u32, frame.pixels)
-        .ok_or_else(|| io::Error::other("Invalid game capture dimensions."))?;
+    event(
+        "ocr.stage",
+        format_args!(
+            "stage=capture_ok pid={pid} width={} height={} elapsed_ms={}",
+            frame.width,
+            frame.height,
+            captured.as_millis()
+        ),
+    );
+
+    let _apartment = Apartment::enter()
+        .map_err(|e| io::Error::other(format!("OCR WINRT INIT FAILED: {e}")))?;
+
+    event("ocr.stage", format_args!("stage=winrt_ok pid={pid}"));
+
+    let engine = OcrEngine::TryCreateFromUserProfileLanguages()
+        .map_err(|e| io::Error::other(format!("OCR ENGINE FAILED: {e}")))?;
+
+    event("ocr.stage", format_args!("stage=engine_ok pid={pid}"));
+
+    let image = RgbaImage::from_raw(
+        frame.width as u32,
+        frame.height as u32,
+        frame.pixels,
+    )
+    .ok_or_else(|| io::Error::other("IMAGE CREATION FAILED: invalid capture dimensions"))?;
+
     let (width, height) = image.dimensions();
-    let limit = OcrEngine::MaxImageDimension().map_err(io::Error::other)?;
+
+    let limit = OcrEngine::MaxImageDimension()
+        .map_err(|e| io::Error::other(format!("OCR MAX DIMENSION FAILED: {e}")))?;
+
     if width.max(height) > limit {
         return Err(io::Error::other(
-            "Game window is too large for Windows OCR.",
+            "OCR IMAGE TOO LARGE FOR WINDOWS OCR",
         ));
+    }
+
+    let scale = (limit / width.max(height)).clamp(1, 3);
+
+    let scanned = if scale > 1 {
+        image::imageops::resize(
+            &image,
+            width * scale,
+            height * scale,
+            FilterType::Lanczos3,
+        )
+    } else {
+        image
+    };
+
+    event(
+        "ocr.stage",
+        format_args!(
+            "stage=recognize_start pid={pid} width={} height={} scale={scale}",
+            scanned.width(),
+            scanned.height()
+        ),
+    );
+
+    let recognizing = Instant::now();
+
+    let result = recognize(
+        &engine,
+        scanned.as_raw(),
+        scanned.width() as usize,
+        scanned.height() as usize,
+    )
+    .map_err(|e| io::Error::other(format!("OCR RECOGNITION FAILED: {e}")))?;
+
+    event(
+        "ocr.scan",
+        format_args!(
+            "pid={pid} capture_ms={} recognize_ms={} scale={scale}",
+            captured.as_millis(),
+            recognizing.elapsed().as_millis()
+        ),
+    );
+
+    let columns = stats_column(&result, scanned.width() as f32)
+        .map_err(|e| io::Error::other(format!("OCR COLUMN DETECTION FAILED: {e}")))?
+        .ok_or_else(|| {
+            io::Error::other(
+                "STATS PANEL NOT FOUND: Open Character in Reborn and try again.",
+            )
+        })?;
+
+    let rows = stat_rows(&result, Some(columns))
+        .map_err(|e| io::Error::other(format!("OCR ROW EXTRACTION FAILED: {e}")))?;
+
+    panel_text(&rows).ok_or_else(|| {
+        io::Error::other("STATS TEXT NOT RECOGNIZED: OCR did not find expected labels.")
+    })
+}
+
     }
     // Scan the whole game window; the Stats column is located from its heading.
     // Resize only when enlarging: at scale 1 the resize would only cost time.
